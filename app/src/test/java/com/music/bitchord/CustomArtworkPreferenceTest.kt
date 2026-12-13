@@ -110,4 +110,15 @@ class CustomArtworkPreferenceTest {
         assertTrue(signature.matchesArtist("an artist"))
         assertFalse(signature.matchesArtist("someone else"))
     }
+
+    @Test
+    fun `artist image and logo are keyed by the artist, not an album`() {
+        assertTrue(CustomArtworkKind.ARTIST_IMAGE.isArtistKeyed)
+        assertTrue(CustomArtworkKind.ARTIST_LOGO.isArtistKeyed)
+        assertFalse(CustomArtworkKind.ALBUM_LOGO.isArtistKeyed)
+
+        val logo = entry(CustomArtworkKind.ARTIST_LOGO, "An Artist", "")
+        assertTrue(logo.matchesArtist("an artist"))
+        assertFalse(logo.matchesArtist("another artist"))
+    }
 }

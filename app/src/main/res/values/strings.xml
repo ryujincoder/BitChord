@@ -420,6 +420,10 @@
     <string name="custom_artwork_album_canvas_subtitle" translatable="false">A looping video for one release</string>
     <string name="custom_artwork_artist_signature" translatable="false">Artist signature</string>
     <string name="custom_artwork_artist_signature_subtitle" translatable="false">Ink drawn in place of the artist name</string>
+    <string name="custom_artwork_artist_image" translatable="false">Artist image</string>
+    <string name="custom_artwork_artist_image_subtitle" translatable="false">The photograph behind the artist page</string>
+    <string name="custom_artwork_artist_logo" translatable="false">Artist logo</string>
+    <string name="custom_artwork_artist_logo_subtitle" translatable="false">A logo drawn in place of the artist name</string>
     <string name="custom_artwork_album_logo" translatable="false">Album logo</string>
     <string name="custom_artwork_album_logo_subtitle" translatable="false">A wordmark drawn over the album title</string>
     <string name="custom_artwork_song_title" translatable="false">Song title</string>
@@ -431,6 +435,15 @@
     <string name="custom_artwork_remove_title" translatable="false">Remove this artwork?</string>
     <string name="custom_artwork_remove_message" translatable="false">“%1$s” will stop using this custom %2$s.</string>
     <string name="custom_artwork_save_failed" translatable="false">Couldn’t attach that file: %1$s</string>
+    <string name="custom_artwork_folder" translatable="false">Custom artwork folder</string>
+    <string name="custom_artwork_folder_subtitle" translatable="false">Keep every custom canvas, image, signature and logo in one folder</string>
+    <string name="custom_artwork_folder_app" translatable="false">App storage</string>
+    <string name="custom_artwork_folder_choose" translatable="false">Choose folder</string>
+    <string name="custom_artwork_folder_change" translatable="false">Change</string>
+    <string name="custom_artwork_folder_use_app" translatable="false">Use app storage</string>
+    <string name="custom_artwork_folder_moving" translatable="false">Moving artwork…</string>
+    <string name="custom_artwork_folder_moved" translatable="false">Moved %1$d files to this folder</string>
+    <string name="custom_artwork_folder_failed" translatable="false">Couldn’t use that folder</string>
     <string name="prefer_apple_artwork" translatable="false">Prefer Apple Music artwork</string>
     <string name="synced_lyrics">Synced lyrics</string>
     <string name="synced_lyrics_subtitle">Lights up the words on the player as they’re sung</string>

@@ -423,6 +423,12 @@ fun DetailScreen(
     val customSignature = remember(page.title, isArtist, customArtworkVersion) {
         if (isArtist) CustomArtworkStore.artistSignature(page.title)?.toArtistSignature() else null
     }
+    val customArtistImage = remember(page.title, isArtist, customArtworkVersion) {
+        if (isArtist) CustomArtworkStore.artistImage(page.title) else null
+    }
+    val customArtistLogo = remember(page.title, isArtist, customArtworkVersion) {
+        if (isArtist) CustomArtworkStore.artistLogo(page.title) else null
+    }
     var signature by remember(page.browseId) { mutableStateOf<ArtistSignature?>(null) }
     // Opened from a track, the title is the whole credit ("A, B & C") until the
     // page loads and swaps in the one artist's name. Searching a credit finds
@@ -458,8 +464,8 @@ fun DetailScreen(
         }
     }
     val palette = rememberArtworkPalette(
-        imageUrl = appleArt?.heroUrl ?: page.thumbnailUrl,
-        keyColors = appleArt?.keyColors(),
+        imageUrl = customArtistImage?.fileUri ?: appleArt?.heroUrl ?: page.thumbnailUrl,
+        keyColors = appleArt?.keyColors().takeIf { customArtistImage == null },
     )
 
     // Narrowing the running order in place — the release equivalent of the
@@ -563,9 +569,11 @@ fun DetailScreen(
     }
     // An artist's clip comes with the same Apple lookup as its photograph.
     val artistVideo = appleArt?.videoUrl
-    LaunchedEffect(artistVideo, canvasEnabled, localPage) {
+    LaunchedEffect(artistVideo, canvasEnabled, localPage, customArtistImage) {
         if (isArtist) {
-            canvas = artistVideo?.takeIf { canvasEnabled && !localPage }?.let { CanvasArtwork(url = it) }
+            canvas = artistVideo
+                ?.takeIf { canvasEnabled && !localPage && customArtistImage == null }
+                ?.let { CanvasArtwork(url = it) }
         }
     }
     val visibleCanvas = canvas?.takeIf { !disableSpotifyCanvas || it.source != CanvasSource.SPOTIFY }
@@ -626,7 +634,7 @@ fun DetailScreen(
                         canvas = visibleCanvas,
                         artHeight = artHeight,
                         listState = listState,
-                        heroUrl = appleArt?.heroUrl,
+                        heroUrl = customArtistImage?.fileUri ?: appleArt?.heroUrl,
                         modifier = Modifier.matchParentSize(),
                     )
                 }
@@ -649,6 +657,7 @@ fun DetailScreen(
                         appleArt = appleArt,
                         signature = signature,
                         customSignature = customSignature,
+                        customLogo = customArtistLogo,
                     )
                 } else {
                     ReleaseHeader(
@@ -727,7 +736,11 @@ fun DetailScreen(
                 (page.subscriberCountText != null || page.monthlyListenerCount != null)
             // The header holds Apple's logo here, so the ink goes at the foot of the page instead.
             val aboutSignature =
-                if (isArtist && appleArt?.logoUrl != null && customSignature == null) signature else null
+                if (isArtist && appleArt?.logoUrl != null && customSignature == null && customArtistLogo == null) {
+                    signature
+                } else {
+                    null
+                }
             val showAbout = (!description.isNullOrBlank() &&
                 (page.type == BrowseType.ALBUM || isArtist)) || hasStats || aboutSignature != null
             fun LazyListScope.aboutItem() {
@@ -1467,14 +1480,16 @@ private fun ArtistHeader(
     appleArt: AppleArtistArt?,
     signature: ArtistSignature?,
     customSignature: ArtistSignature?,
+    customLogo: CustomArtworkEntry?,
 ) {
     Box(Modifier.fillMaxWidth()) {
         Spacer(Modifier.fillMaxWidth().height(artHeight + HEADER_DROP - ARTIST_HEADER_LIFT))
-        // The listener's own ink comes before both providers. With one attached,
-        // Apple's title logo is not drawn at all; without one, it keeps the
-        // priority it always had over the signature API.
-        val activeSignature = customSignature ?: signature
-        val logoUrl = appleArt?.logoUrl.takeIf { customSignature == null }
+        // The listener's own logo comes before Apple's, and their own ink before
+        // both signatures. A custom logo suppresses the signature entirely: the
+        // page has already said the artist's name in the listener's chosen form.
+        val customLogoUrl = customLogo?.fileUri
+        val activeSignature = if (customLogo != null) null else customSignature ?: signature
+        val logoUrl = customLogoUrl ?: appleArt?.logoUrl.takeIf { customSignature == null }
         val signatureUrl = activeSignature?.imageUrl.takeIf { logoUrl == null }
         val imageUrl = logoUrl ?: signatureUrl
         // Signature vectors are dark ink on transparency — over a dark artist
@@ -1499,8 +1514,11 @@ private fun ArtistHeader(
             // (white paper to transparency, strokes to white); vectors are
             // tinted at draw time instead.
             val isSignatureScan = logoUrl == null && activeSignature != null && !isSignatureSvg
-            val aspect = (if (logoUrl != null) appleArt?.logoAspect else activeSignature?.aspect)
-                ?.coerceIn(0.4f, 6f) ?: 1f
+            val aspect = when {
+                customLogo != null -> customLogo.aspect
+                logoUrl != null -> appleArt?.logoAspect
+                else -> activeSignature?.aspect
+            }?.coerceIn(0.4f, 6f) ?: 1f
             // Remembered, and at the size the URL already names: nothing about the
             // load waits on layout to decide how big to decode, and a recomposition
             // can't hand Coil a new request that cancels the one in flight.

@@ -1,5 +1,6 @@
 package com.music.bitchord.ui.screens
 
+import android.content.Intent
 import android.net.Uri
 import android.provider.OpenableColumns
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -18,6 +19,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -39,16 +41,78 @@ import kotlinx.coroutines.launch
 /**
  * Settings → Custom artwork.
  *
- * The four things a listener can supply are one list rather than four screens:
- * they are added by the same form, differ only in what they are matched
- * against, and are removed from the same place. Canvases are videos; signatures
- * and album logos are images.
+ * One list covers every kind: canvases are videos, the rest are images, and
+ * they differ only in what they are matched against. The same page also chooses
+ * the folder they live in; selecting one moves the existing app-private files
+ * into it so the whole collection stays in one place.
  */
 @Composable
 internal fun CustomArtworkSettings() {
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val entries by CustomArtworkStore.entries.collectAsStateWithLifecycle()
+    val folder by CustomArtworkStore.folderUri.collectAsStateWithLifecycle()
     var editing by remember { mutableStateOf<CustomArtworkKind?>(null) }
     var removing by remember { mutableStateOf<CustomArtworkEntry?>(null) }
+    var moving by remember { mutableStateOf(false) }
+    var folderMessage by remember { mutableStateOf<String?>(null) }
+    var folderLabel by remember(folder) { mutableStateOf<String?>(null) }
+
+    LaunchedEffect(folder) {
+        folderLabel = folder?.let { CustomArtworkStore.folderDisplayName(context, Uri.parse(it)) }
+    }
+
+    val folderPicker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        val flags = Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+        val persisted = runCatching {
+            context.contentResolver.takePersistableUriPermission(uri, flags)
+        }.isSuccess
+        if (!persisted) {
+            folderMessage = context.getString(R.string.custom_artwork_folder_failed)
+            return@rememberLauncherForActivityResult
+        }
+        moving = true
+        folderMessage = null
+        scope.launch {
+            val result = CustomArtworkStore.moveAllToFolder(context, uri)
+            moving = false
+            folderMessage = result.fold(
+                onSuccess = { context.getString(R.string.custom_artwork_folder_moved, it) },
+                onFailure = { context.getString(R.string.custom_artwork_folder_failed) },
+            )
+        }
+    }
+
+    SettingsGroup(footer = stringResource(R.string.custom_artwork_folder_subtitle)) {
+        SettingsRow(
+            icon = SfIcons.Folder,
+            title = stringResource(R.string.custom_artwork_folder),
+            subtitle = when {
+                moving -> stringResource(R.string.custom_artwork_folder_moving)
+                folderMessage != null -> folderMessage
+                folder != null -> folderLabel ?: stringResource(R.string.custom_artwork_folder)
+                else -> stringResource(R.string.custom_artwork_folder_app)
+            },
+            value = stringResource(
+                if (folder != null) R.string.custom_artwork_folder_change else R.string.custom_artwork_folder_choose,
+            ),
+            enabled = !moving,
+            onClick = { folderPicker.launch(null) },
+        )
+        if (folder != null) {
+            RowDivider()
+            SettingsRow(
+                icon = SfIcons.Storage,
+                title = stringResource(R.string.custom_artwork_folder_use_app),
+                enabled = !moving,
+                onClick = {
+                    CustomArtworkStore.setFolder(null)
+                    folderMessage = null
+                },
+            )
+        }
+    }
 
     SettingsGroup(
         header = stringResource(R.string.custom_artwork_add),
@@ -149,14 +213,15 @@ private fun CustomArtworkDialog(kind: CustomArtworkKind, onDismiss: () -> Unit) 
     }
 
     val isAlbumKeyed = kind == CustomArtworkKind.ALBUM_CANVAS || kind == CustomArtworkKind.ALBUM_LOGO
-    val effectiveArtist = if (kind == CustomArtworkKind.ARTIST_SIGNATURE) title else artist
+    val isArtistKeyed = kind.isArtistKeyed
+    val effectiveArtist = if (isArtistKeyed) title else artist
     val titleLabel = when {
-        kind == CustomArtworkKind.ARTIST_SIGNATURE -> stringResource(R.string.custom_artwork_artist)
+        isArtistKeyed -> stringResource(R.string.custom_artwork_artist)
         isAlbumKeyed -> stringResource(R.string.custom_artwork_album)
         else -> stringResource(R.string.custom_artwork_song_title)
     }
     val canSave = !saving && picked != null && effectiveArtist.isNotBlank() &&
-        (kind == CustomArtworkKind.ARTIST_SIGNATURE || title.isNotBlank())
+        (isArtistKeyed || title.isNotBlank())
 
     AlertDialog(
         onDismissRequest = { if (!saving) onDismiss() },
@@ -176,7 +241,7 @@ private fun CustomArtworkDialog(kind: CustomArtworkKind, onDismiss: () -> Unit) 
                     singleLine = true,
                     modifier = Modifier.fillMaxWidth(),
                 )
-                if (kind != CustomArtworkKind.ARTIST_SIGNATURE) {
+                if (!isArtistKeyed) {
                     Spacer(Modifier.height(8.dp))
                     OutlinedTextField(
                         value = artist,
@@ -217,7 +282,7 @@ private fun CustomArtworkDialog(kind: CustomArtworkKind, onDismiss: () -> Unit) 
                     scope.launch {
                         val result = CustomArtworkStore.add(
                             kind = kind,
-                            songTitle = if (kind == CustomArtworkKind.ARTIST_SIGNATURE) effectiveArtist else title,
+                            songTitle = if (isArtistKeyed) effectiveArtist else title,
                             artist = effectiveArtist,
                             album = if (isAlbumKeyed) title else "",
                             source = source,
@@ -246,6 +311,8 @@ private val CustomArtworkKind.labelRes: Int
     get() = when (this) {
         CustomArtworkKind.SONG_CANVAS -> R.string.custom_artwork_song_canvas
         CustomArtworkKind.ALBUM_CANVAS -> R.string.custom_artwork_album_canvas
+        CustomArtworkKind.ARTIST_IMAGE -> R.string.custom_artwork_artist_image
+        CustomArtworkKind.ARTIST_LOGO -> R.string.custom_artwork_artist_logo
         CustomArtworkKind.ARTIST_SIGNATURE -> R.string.custom_artwork_artist_signature
         CustomArtworkKind.ALBUM_LOGO -> R.string.custom_artwork_album_logo
     }
@@ -254,6 +321,8 @@ private val CustomArtworkKind.subtitleRes: Int
     get() = when (this) {
         CustomArtworkKind.SONG_CANVAS -> R.string.custom_artwork_song_canvas_subtitle
         CustomArtworkKind.ALBUM_CANVAS -> R.string.custom_artwork_album_canvas_subtitle
+        CustomArtworkKind.ARTIST_IMAGE -> R.string.custom_artwork_artist_image_subtitle
+        CustomArtworkKind.ARTIST_LOGO -> R.string.custom_artwork_artist_logo_subtitle
         CustomArtworkKind.ARTIST_SIGNATURE -> R.string.custom_artwork_artist_signature_subtitle
         CustomArtworkKind.ALBUM_LOGO -> R.string.custom_artwork_album_logo_subtitle
     }
@@ -262,6 +331,8 @@ private val CustomArtworkKind.icon: ImageVector
     get() = when (this) {
         CustomArtworkKind.SONG_CANVAS -> SfIcons.Animation
         CustomArtworkKind.ALBUM_CANVAS -> SfIcons.Video
+        CustomArtworkKind.ARTIST_IMAGE -> SfIcons.Person
+        CustomArtworkKind.ARTIST_LOGO -> SfIcons.Font
         CustomArtworkKind.ARTIST_SIGNATURE -> SfIcons.Draw
         CustomArtworkKind.ALBUM_LOGO -> SfIcons.Album
     }

@@ -1,8 +1,10 @@
 package com.music.bitchord.data.canvas
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.graphics.BitmapFactory
 import android.net.Uri
+import android.provider.DocumentsContract
 import android.provider.OpenableColumns
 import android.webkit.MimeTypeMap
 import com.music.bitchord.data.DebugLog as Log
@@ -15,25 +17,30 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.InputStream
+import java.io.OutputStream
 import java.util.Locale
 import java.util.UUID
 
 /**
- * The four kinds of artwork a listener can supply themselves.
+ * The kinds of artwork a listener can supply themselves.
  *
- * Canvases are videos; signatures and album logos are still images. They are
- * kept in one list so Settings can manage them together, but they are looked up
- * by different keys: a song canvas by title and artist, an album canvas or logo
- * by album and artist, a signature by artist alone.
+ * Canvases are videos; every other kind is an image. They are kept in one list
+ * so Settings can manage them together, but they are looked up by different
+ * keys: a song canvas by title and artist, an album canvas/logo by album and
+ * artist, an artist image/logo/signature by artist alone.
  */
 enum class CustomArtworkKind {
     SONG_CANVAS,
     ALBUM_CANVAS,
+    ARTIST_IMAGE,
+    ARTIST_LOGO,
     ARTIST_SIGNATURE,
     ALBUM_LOGO;
 
     val isVideo: Boolean get() = this == SONG_CANVAS || this == ALBUM_CANVAS
     val isSignature: Boolean get() = this == ARTIST_SIGNATURE
+    val isArtistKeyed: Boolean get() = this == ARTIST_IMAGE || this == ARTIST_LOGO || this == ARTIST_SIGNATURE
 }
 
 /** One attachment, and where its copied file lives. */
@@ -45,12 +52,16 @@ data class CustomArtworkEntry(
     val artist: String,
     /** Album title for the album-keyed kinds, else blank. */
     val album: String,
+    /** App-private file path, blank when [uri] holds a document URI. */
     val path: String,
     val mimeType: String,
     /** Width over height, read from the image; 1 for a video. */
     val aspect: Float,
+    /** `content://` document URI when the artwork lives in the chosen folder. */
+    val uri: String = "",
 ) {
-    val fileUri: String get() = Uri.fromFile(File(path)).toString()
+    val fileUri: String
+        get() = uri.takeIf { it.isNotBlank() } ?: Uri.fromFile(File(path)).toString()
 
     /** Lowercase extension-like format, e.g. "png" or "svg". */
     val format: String
@@ -75,34 +86,41 @@ data class CustomArtworkEntry(
 }
 
 /**
- * Artwork the listener attached themselves, copied out of the document picker
- * and kept in app storage.
+ * Artwork the listener attached themselves, copied out of the document picker.
  *
  * Kept apart from [CanvasRepository] on purpose. A provider answer is a guess
  * that has to be checked against the track; this is not a guess — the listener
- * said which song or album it belongs to — so it is looked up first and wins.
- * The matching is still name-based rather than id-based, because the same
+ * said which song, album or artist it belongs to — so it is looked up first and
+ * wins. The matching is name-based rather than id-based, because the same
  * album arrives under a different browse id from a search, a library and a
  * download, and a custom canvas should follow the release, not one of them.
  *
- * Files are copied rather than referenced: a `content://` grant from the
- * picker is not guaranteed to outlive the process, and Auto Backup would not
- * carry a file the app never owned.
+ * By default files are copied into app storage. The listener can choose a
+ * document-tree folder instead, in which case new attachments are written there
+ * as `content://` documents and the existing app-private ones can be moved into
+ * it. Either way the entry holds a URI the player and Coil can both open.
  */
 object CustomArtworkStore {
 
     private const val TAG = "CustomArtwork"
     private const val DIR_NAME = "custom-artwork"
     private const val INDEX_NAME = "index.json"
+    private const val PREFS_NAME = "bitchord_custom_artwork"
+    private const val KEY_FOLDER_URI = "folder_uri"
     private const val MAX_VIDEO_BYTES = 150L * 1024 * 1024
     private const val MAX_IMAGE_BYTES = 25L * 1024 * 1024
 
     private val lock = Any()
     private var appContext: Context? = null
     private var indexFile: File? = null
+    private var prefs: SharedPreferences? = null
 
     private val _entries = MutableStateFlow<List<CustomArtworkEntry>>(emptyList())
     val entries: StateFlow<List<CustomArtworkEntry>> = _entries.asStateFlow()
+
+    /** The chosen document-tree folder, or null for app-private storage. */
+    private val _folderUri = MutableStateFlow<String?>(null)
+    val folderUri: StateFlow<String?> = _folderUri.asStateFlow()
 
     /** Ticks whenever an attachment is added or removed, so caches can re-read. */
     private val _updates = MutableStateFlow(0)
@@ -114,6 +132,8 @@ object CustomArtworkStore {
             appContext = ctx
             val dir = File(ctx.filesDir, DIR_NAME).apply { mkdirs() }
             indexFile = File(dir, INDEX_NAME)
+            prefs = ctx.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            _folderUri.value = prefs?.getString(KEY_FOLDER_URI, null)
             _entries.value = readIndex(indexFile!!)
         }
     }
@@ -128,6 +148,12 @@ object CustomArtworkStore {
     fun albumCanvas(album: String, artist: String): CustomArtworkEntry? =
         first { it.kind == CustomArtworkKind.ALBUM_CANVAS && it.matchesAlbum(album, artist) }
 
+    fun artistImage(artist: String): CustomArtworkEntry? =
+        first { it.kind == CustomArtworkKind.ARTIST_IMAGE && it.matchesArtist(artist) }
+
+    fun artistLogo(artist: String): CustomArtworkEntry? =
+        first { it.kind == CustomArtworkKind.ARTIST_LOGO && it.matchesArtist(artist) }
+
     fun artistSignature(artist: String): CustomArtworkEntry? =
         first { it.kind == CustomArtworkKind.ARTIST_SIGNATURE && it.matchesArtist(artist) }
 
@@ -135,8 +161,34 @@ object CustomArtworkStore {
         first { it.kind == CustomArtworkKind.ALBUM_LOGO && it.matchesAlbum(album, artist) }
 
     /**
-     * Copies [source] into app storage and records it, replacing any earlier
-     * attachment with the same kind and names.
+     * Chooses where future attachments are written. [uri] is a document-tree
+     * URI whose read/write permission the caller has already persisted; null
+     * returns to app-private storage.
+     */
+    fun setFolder(uri: Uri?) {
+        val value = uri?.toString()?.takeIf { it.isNotBlank() }
+        _folderUri.value = value
+        prefs?.edit()?.putString(KEY_FOLDER_URI, value)?.apply()
+    }
+
+    /** Reads the chosen folder's display name for Settings. */
+    fun folderDisplayName(context: Context, uri: Uri): String? = runCatching {
+        val doc = DocumentsContract.buildDocumentUriUsingTree(
+            uri,
+            DocumentsContract.getTreeDocumentId(uri),
+        )
+        context.contentResolver.query(
+            doc,
+            arrayOf(DocumentsContract.Document.COLUMN_DISPLAY_NAME),
+            null,
+            null,
+            null,
+        )?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
+    }.getOrNull()
+
+    /**
+     * Copies [source] into the chosen folder (or app storage) and records it,
+     * replacing any earlier attachment with the same kind and names.
      *
      * Runs on IO because a canvas can be a few dozen megabytes. The failure is
      * returned rather than thrown: the editor puts its message under the form.
@@ -150,13 +202,13 @@ object CustomArtworkStore {
     ): Result<CustomArtworkEntry> = withContext(Dispatchers.IO) {
         val ctx = appContext ?: return@withContext Result.failure(IllegalStateException("Artwork store is not ready"))
         val credit = artist.trim()
-        val title = if (kind == CustomArtworkKind.ARTIST_SIGNATURE) credit else songTitle.trim()
+        val title = if (kind.isArtistKeyed) credit else songTitle.trim()
         val release = album.trim()
-        if (kind != CustomArtworkKind.ARTIST_SIGNATURE && (title.isEmpty() || credit.isEmpty())) {
-            return@withContext Result.failure(IllegalArgumentException("Title and artist are required"))
-        }
-        if (kind == CustomArtworkKind.ARTIST_SIGNATURE && credit.isEmpty()) {
+        if (kind.isArtistKeyed && credit.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Artist is required"))
+        }
+        if (!kind.isArtistKeyed && (title.isEmpty() || credit.isEmpty())) {
+            return@withContext Result.failure(IllegalArgumentException("Title and artist are required"))
         }
         if ((kind == CustomArtworkKind.ALBUM_CANVAS || kind == CustomArtworkKind.ALBUM_LOGO) && release.isEmpty()) {
             return@withContext Result.failure(IllegalArgumentException("Album is required"))
@@ -181,29 +233,51 @@ object CustomArtworkStore {
             ?: displayName?.substringAfterLast('.', "")?.takeIf { it.length in 1..8 }
             ?: if (kind.isVideo) "mp4" else "png"
         val id = UUID.randomUUID().toString()
-        val target = File(File(ctx.filesDir, DIR_NAME).apply { mkdirs() }, "$id.$extension")
-        val limit = if (kind.isVideo) MAX_VIDEO_BYTES else MAX_IMAGE_BYTES
-        val copied = runCatching {
-            ctx.contentResolver.openInputStream(source)?.use { input ->
-                target.outputStream().use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    var total = 0L
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read < 0) break
-                        total += read
-                        if (total > limit) throw ArtworkTooLargeException()
-                        output.write(buffer, 0, read)
-                    }
-                }
-            } ?: error("Could not open the chosen file")
+        val limit = maxBytes(kind)
+        val document = _folderUri.value?.let { Uri.parse(it) }?.let { folder ->
+            runCatching {
+                createDocument(ctx, folder, mime, documentName(kind, title, extension, id))
+            }.getOrNull()
         }
-        copied.exceptionOrNull()?.let { failure ->
-            target.delete()
-            val message = if (failure is ArtworkTooLargeException) {
-                "That file is too large. Choose one under ${if (kind.isVideo) "150 MB" else "25 MB"}."
-            } else {
-                failure.message ?: "Could not copy the chosen file"
+        var uri = ""
+        var path = ""
+        var failure: Throwable? = null
+
+        if (document != null) {
+            runCatching {
+                ctx.contentResolver.openInputStream(source)?.use { input ->
+                    ctx.contentResolver.openOutputStream(document)?.use { output ->
+                        copyLimited(input, output, limit)
+                    } ?: error("Could not open the chosen folder")
+                } ?: error("Could not open the chosen file")
+            }.onSuccess {
+                uri = document.toString()
+            }.onFailure {
+                failure = it
+                runCatching { DocumentsContract.deleteDocument(ctx.contentResolver, document) }
+            }
+        }
+
+        if (uri.isEmpty()) {
+            val target = File(File(ctx.filesDir, DIR_NAME).apply { mkdirs() }, "$id.$extension")
+            runCatching {
+                ctx.contentResolver.openInputStream(source)?.use { input ->
+                    target.outputStream().use { output -> copyLimited(input, output, limit) }
+                } ?: error("Could not open the chosen file")
+            }.onSuccess {
+                path = target.absolutePath
+            }.onFailure {
+                failure = it
+                target.delete()
+            }
+        }
+
+        if (uri.isEmpty() && path.isEmpty()) {
+            val message = when (val error = failure) {
+                is ArtworkTooLargeException -> {
+                    "That file is too large. Choose one under ${if (kind.isVideo) "150 MB" else "25 MB"}."
+                }
+                else -> error?.message ?: "Could not copy the chosen file"
             }
             return@withContext Result.failure(IllegalStateException(message))
         }
@@ -212,23 +286,22 @@ object CustomArtworkStore {
             id = id,
             kind = kind,
             title = title,
-            artist = if (kind.isSignature) "" else credit,
+            artist = if (kind.isArtistKeyed) "" else credit,
             album = release,
-            path = target.absolutePath,
+            path = path,
             mimeType = mime,
-            aspect = if (kind.isVideo) 1f else imageAspect(target, mime, kind),
+            aspect = if (kind.isVideo) 1f else imageAspect(ctx, uri.ifEmpty { path }, mime, kind),
+            uri = uri,
         )
         synchronized(lock) {
             val replaced = _entries.value.filter { existing ->
-                existing.kind == kind && when (kind) {
-                    CustomArtworkKind.SONG_CANVAS -> existing.matchesSong(title, credit)
-                    CustomArtworkKind.ALBUM_CANVAS,
-                    CustomArtworkKind.ALBUM_LOGO,
-                    -> existing.matchesAlbum(title, credit)
-                    CustomArtworkKind.ARTIST_SIGNATURE -> existing.matchesArtist(credit)
+                existing.kind == kind && when {
+                    kind == CustomArtworkKind.SONG_CANVAS -> existing.matchesSong(title, credit)
+                    kind.isArtistKeyed -> existing.matchesArtist(credit)
+                    else -> existing.matchesAlbum(title, credit)
                 }
             }
-            replaced.forEach { File(it.path).delete() }
+            replaced.forEach { deleteEntry(ctx, it) }
             val next = _entries.value.filterNot { it in replaced } + entry
             _entries.value = next
             writeIndex(next)
@@ -238,14 +311,58 @@ object CustomArtworkStore {
     }
 
     fun remove(id: String) {
+        val ctx = appContext ?: return
         synchronized(lock) {
             val entry = _entries.value.firstOrNull { it.id == id } ?: return
-            File(entry.path).delete()
+            deleteEntry(ctx, entry)
             val next = _entries.value.filterNot { it.id == id }
             _entries.value = next
             writeIndex(next)
         }
         _updates.value++
+    }
+
+    /**
+     * Moves every app-private attachment into [folder] and remembers the folder
+     * for new ones. Entries already in a document folder are left alone.
+     *
+     * A file that cannot be copied stays where it was rather than being dropped
+     * from the index; the count returned is how many actually moved.
+     */
+    suspend fun moveAllToFolder(context: Context, folder: Uri): Result<Int> = withContext(Dispatchers.IO) {
+        setFolder(folder)
+        val ctx = context.applicationContext
+        var moved = 0
+        val updated = _entries.value.map { entry ->
+            if (entry.uri.isNotBlank() || entry.path.isBlank()) return@map entry
+            val old = File(entry.path)
+            if (!old.isFile) return@map entry
+            val extension = old.extension.takeIf { it.isNotBlank() }
+                ?: if (entry.kind.isVideo) "mp4" else "png"
+            val document = runCatching {
+                createDocument(ctx, folder, entry.mimeType, documentName(entry.kind, entry.title, extension, entry.id))
+            }.getOrNull() ?: return@map entry
+            val copied = runCatching {
+                old.inputStream().use { input ->
+                    ctx.contentResolver.openOutputStream(document)?.use { output ->
+                        copyLimited(input, output, maxBytes(entry.kind))
+                    } ?: error("Could not open the chosen folder")
+                }
+            }.isSuccess
+            if (!copied) {
+                runCatching { DocumentsContract.deleteDocument(ctx.contentResolver, document) }
+                return@map entry
+            }
+            old.delete()
+            moved++
+            entry.copy(uri = document.toString(), path = "")
+        }
+        synchronized(lock) {
+            _entries.value = updated
+            writeIndex(updated)
+        }
+        _updates.value++
+        Result.success(moved)
     }
 
     private fun first(predicate: (CustomArtworkEntry) -> Boolean): CustomArtworkEntry? =
@@ -260,7 +377,7 @@ object CustomArtworkStore {
                 for (i in 0 until array.length()) {
                     val json = array.optJSONObject(i) ?: continue
                     val entry = parseEntry(json) ?: continue
-                    if (File(entry.path).isFile) add(entry)
+                    if (entry.uri.isNotBlank() || File(entry.path).isFile) add(entry)
                 }
             }
         }.getOrElse {
@@ -276,9 +393,10 @@ object CustomArtworkStore {
             title = json.optString("title"),
             artist = json.optString("artist"),
             album = json.optString("album"),
-            path = json.getString("path"),
+            path = json.optString("path"),
             mimeType = json.optString("mimeType"),
             aspect = json.optDouble("aspect", 1.0).toFloat(),
+            uri = json.optString("uri"),
         )
     }.getOrNull()
 
@@ -296,7 +414,8 @@ object CustomArtworkStore {
                         .put("album", entry.album)
                         .put("path", entry.path)
                         .put("mimeType", entry.mimeType)
-                        .put("aspect", entry.aspect.toDouble()),
+                        .put("aspect", entry.aspect.toDouble())
+                        .put("uri", entry.uri),
                 )
             }
             val target = JSONObject().put("entries", array).toString()
@@ -309,6 +428,52 @@ object CustomArtworkStore {
         }.onFailure { Log.d(TAG, "could not write the index: ${it.message}") }
     }
 
+    private fun deleteEntry(context: Context, entry: CustomArtworkEntry) {
+        if (entry.uri.isNotBlank()) {
+            runCatching { DocumentsContract.deleteDocument(context.contentResolver, Uri.parse(entry.uri)) }
+        } else if (entry.path.isNotBlank()) {
+            File(entry.path).delete()
+        }
+    }
+
+    private fun createDocument(context: Context, tree: Uri, mime: String, name: String): Uri? {
+        val parent = DocumentsContract.buildDocumentUriUsingTree(
+            tree,
+            DocumentsContract.getTreeDocumentId(tree),
+        )
+        return DocumentsContract.createDocument(context.contentResolver, parent, mime, name)
+    }
+
+    private fun documentName(
+        kind: CustomArtworkKind,
+        title: String,
+        extension: String,
+        id: String,
+    ): String {
+        val safe = title
+            .replace(Regex("[^A-Za-z0-9 _.-]"), "")
+            .trim()
+            .replace(Regex("\\s+"), "_")
+            .take(60)
+            .ifBlank { "artwork" }
+        return "${kind.name.lowercase(Locale.ROOT)}_${safe}_${id.take(8)}.$extension"
+    }
+
+    private fun copyLimited(input: InputStream, output: OutputStream, limit: Long) {
+        val buffer = ByteArray(64 * 1024)
+        var total = 0L
+        while (true) {
+            val read = input.read(buffer)
+            if (read < 0) break
+            total += read
+            if (total > limit) throw ArtworkTooLargeException()
+            output.write(buffer, 0, read)
+        }
+    }
+
+    private fun maxBytes(kind: CustomArtworkKind): Long =
+        if (kind.isVideo) MAX_VIDEO_BYTES else MAX_IMAGE_BYTES
+
     private fun displayName(context: Context, uri: Uri): String? = runCatching {
         context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)
             ?.use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
@@ -320,9 +485,17 @@ object CustomArtworkStore {
         return MimeTypeMap.getSingleton().getMimeTypeFromExtension(extension)
     }
 
-    private fun imageAspect(file: File, mime: String, kind: CustomArtworkKind): Float {
+    private fun imageAspect(context: Context, source: String, mime: String, kind: CustomArtworkKind): Float {
         val options = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-        BitmapFactory.decodeFile(file.absolutePath, options)
+        if (source.startsWith("content://")) {
+            runCatching {
+                context.contentResolver.openInputStream(Uri.parse(source))?.use {
+                    BitmapFactory.decodeStream(it, null, options)
+                }
+            }
+        } else {
+            BitmapFactory.decodeFile(source, options)
+        }
         if (options.outWidth > 0 && options.outHeight > 0) {
             return options.outWidth.toFloat() / options.outHeight
         }
@@ -352,7 +525,7 @@ internal fun CustomArtworkEntry.matchesSong(title: String, artist: String): Bool
 internal fun CustomArtworkEntry.matchesAlbum(album: String, artist: String): Boolean =
     sameText(this.album.ifBlank { title }, album) && artistMatches(this.artist, artist)
 
-/** A handwritten signature is keyed by the artist's name alone. */
+/** A handwritten signature, artist image or artist logo is keyed by name alone. */
 internal fun CustomArtworkEntry.matchesArtist(artist: String): Boolean =
     sameText(title, artist)
 
